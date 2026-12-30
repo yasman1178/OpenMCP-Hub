@@ -2,7 +2,7 @@
 
 Open-source, self-hosted infrastructure for OCR and automation: REST API, official MCP server, Redis queue, PostgreSQL job store, isolated OCR worker, dashboard, metrics, and Docker Compose.
 
-**Status:** feature-complete self-hosted MVP. It is not yet a certified production service; security review, real-host validation, backups, and load tests remain necessary before sensitive or high-volume use.
+**Status:** feature-complete self-hosted MVP. CI verifies Python compilation, tests, and container build. It is not a certified production service; real-host validation, security review, backups, and load tests remain necessary before sensitive or high-volume use.
 
 ## Included
 - FastAPI health/readiness and authenticated OCR REST endpoints.
@@ -16,9 +16,10 @@ Open-source, self-hosted infrastructure for OCR and automation: REST API, offici
 - Hourly orphan-upload cleanup and 30-day retention for completed/failed job records.
 - Docker CPU/memory limits, read-only app containers, dropped Linux capabilities, and private DB/Redis.
 
-## Start
+## Quick start
 ```bash
 cp .env.example .env
+chmod 600 .env
 openssl rand -hex 32
 openssl rand -hex 32
 openssl rand -hex 32
@@ -31,6 +32,15 @@ curl http://127.0.0.1:8080/health
 curl http://127.0.0.1:8080/ready
 ```
 Open `http://127.0.0.1:8080/dashboard` and enter the API token.
+
+## HTTPS deployment
+For a server with a DNS name pointed to it, set `DOMAIN` in `.env`, open inbound TCP 80/443 (and UDP 443 if HTTP/3 is desired), then start the optional Caddy edge proxy:
+
+```bash
+docker compose --profile edge up -d --build
+```
+
+Caddy obtains and renews TLS certificates automatically. The API remains bound to loopback on the host; only Caddy publishes public web ports. See [deployment guide](docs/DEPLOYMENT.md). A VPS, domain, and provider account are not included or provisioned by this repository.
 
 ## REST examples
 ```bash
@@ -69,11 +79,13 @@ For local trusted stdio use: `python -m app.mcp_server`.
 - `GET /v1/metrics`: authenticated JSON job counters.
 - `GET /metrics`: authenticated Prometheus metrics.
 - `docker compose logs -f api ocr-worker cleanup`: logs.
+- `scripts/backup.sh`: create a PostgreSQL custom-format backup.
+- `scripts/restore.sh BACKUP_FILE`: restore a backup (destructive to existing database contents).
 
 Files are deleted after processing or failure; cleanup deletes orphan files older than 24 hours. Completed/failed job records and OCR output are retained for 30 days. Configure and test database backups and restore.
 
 ## Security boundaries
-The MVP uses one shared bearer token, not multi-user identity or scoped tokens. API port binds to localhost. Put it behind HTTPS before remote access; never publish Postgres/Redis. Worker container limits are not a hostile-file sandbox. Before production, add scoped identities, audit logs, host firewall/updates, OS-level sandboxing, malware scanning, backups, retention policy, and security/load testing. Do not process confidential documents until those controls are reviewed.
+The MVP uses one shared bearer token, not multi-user identity or scoped tokens. API port binds to localhost. Put it behind HTTPS before remote access; never publish Postgres/Redis. Worker container limits are not a hostile-file sandbox. Before production, add scoped identities, audit logs, host firewall/updates, OS-level sandboxing, malware scanning, tested off-host backups, retention/privacy policy, and security/load testing. Do not process confidential documents until those controls are reviewed.
 
 This public project is separate from private business systems. No private project code, customer data, credentials, or keys belong here.
 
