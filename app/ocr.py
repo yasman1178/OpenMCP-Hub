@@ -1,10 +1,14 @@
 from pathlib import Path
+import warnings
 
 import fitz
 import pytesseract
 from PIL import Image, ImageOps
 
 from app.config import settings
+
+Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
+warnings.simplefilter("error", Image.DecompressionBombWarning)
 
 
 def _recognize(image: Image.Image) -> str:
@@ -26,6 +30,9 @@ def process_document(file_path: str, suffix: str) -> dict:
                 if document.page_count < 1 or document.page_count > settings.max_pdf_pages:
                     raise ValueError("PDF page count is outside configured limits")
                 for index, page in enumerate(document):
+                    estimated_pixels = page.rect.width * page.rect.height * 4
+                    if estimated_pixels > settings.max_image_pixels:
+                        raise ValueError("PDF page dimensions exceed configured pixel limit")
                     pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
                     image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
                     pages.append({"page": index + 1, "text": _recognize(image)})
