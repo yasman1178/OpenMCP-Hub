@@ -1,74 +1,88 @@
 # OpenMCP Hub
 
-Open-source, self-hosted infrastructure for document processing and automation tools, with a small API and a queued OCR worker.
+Open-source, self-hosted infrastructure for OCR and automation: REST API, official MCP server, Redis queue, PostgreSQL job store, isolated OCR worker, dashboard, metrics, and Docker Compose.
 
-**Status:** early development; not production-ready.
+**Status:** feature-complete self-hosted MVP. It is not yet a certified production service; security review, real-host validation, backups, and load tests remain necessary before sensitive or high-volume use.
 
-## Current implementation
-- FastAPI service with health and Redis readiness checks.
-- Authenticated OCR upload and job-status endpoints.
-- Redis-backed RQ queue and a separate worker container.
-- Tesseract OCR for Arabic and English images and PDFs.
-- PDF page, upload size, image pixel, queue length, and job-time limits.
-- PostgreSQL and Redis services in Docker Compose.
+## Included
+- FastAPI health/readiness and authenticated OCR REST endpoints.
+- Official MCP Python SDK over Streamable HTTP at `/mcp`.
+- MCP tools for health, document submission, recent jobs, and job results.
+- Browser control dashboard at `/dashboard`; token is held in page memory only.
+- Tesseract Arabic/English OCR for images and PDFs, with PyMuPDF rendering.
+- PostgreSQL persistence for job metadata and extracted results.
+- Redis/RQ asynchronous worker, per-IP upload rate limit, queue cap and worker timeout.
+- JSON counters and Prometheus text metrics.
+- Hourly orphan-upload cleanup and 30-day retention for completed/failed job records.
+- Docker CPU/memory limits, read-only app containers, dropped Linux capabilities, and private DB/Redis.
 
-OCR is performed locally by Tesseract; no paid OCR API is called. PDF pages are rendered with PyMuPDF. OCR output is kept in Redis job results for 24 hours; source files are deleted by the worker after processing. Failed jobs retain diagnostic details only in worker logs.
-
-## Quick start
-Copy the template and set unique secrets:
+## Start
 ```bash
 cp .env.example .env
 openssl rand -hex 32
+openssl rand -hex 32
+openssl rand -hex 32
 ```
-Generate a second independent value for INTERNAL_API_TOKEN. Set a strong POSTGRES_PASSWORD and keep .env private.
+Set the three generated values as `APP_SECRET_KEY`, `INTERNAL_API_TOKEN`, and `POSTGRES_PASSWORD`. Set the same database password in `POSTGRES_PASSWORD` and `DATABASE_URL`. Never commit `.env`.
 
-Start the stack:
 ```bash
 docker compose up -d --build
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/ready
 ```
+Open `http://127.0.0.1:8080/dashboard` and enter the API token.
 
-Check API health:
-```bash
-curl http://localhost:8080/health
-```
-
-Submit an OCR document (replace the token and file path):
+## REST examples
 ```bash
 curl -X POST http://localhost:8080/v1/ocr/jobs \
   -H "Authorization: Bearer YOUR_INTERNAL_API_TOKEN" \
   -F "file=@./document.pdf"
-```
-
-Check a job:
-```bash
+curl http://localhost:8080/v1/ocr/jobs?limit=20 \
+  -H "Authorization: Bearer YOUR_INTERNAL_API_TOKEN"
 curl http://localhost:8080/v1/ocr/jobs/JOB_ID \
   -H "Authorization: Bearer YOUR_INTERNAL_API_TOKEN"
 ```
 
-Logs:
-```bash
-docker compose logs -f api ocr-worker
+## MCP
+Endpoint: `http://localhost:8080/mcp` (Streamable HTTP, bearer protected). Tools:
+- `system_status`
+- `submit_ocr_document` (base64 input, max 4 MiB)
+- `list_recent_ocr_jobs`
+- `get_ocr_job`
+
+Example host configuration:
+```json
+{
+  "mcpServers": {
+    "openmcp-hub": {
+      "url": "http://localhost:8080/mcp",
+      "headers": {"Authorization": "Bearer YOUR_INTERNAL_API_TOKEN"}
+    }
+  }
+}
 ```
+For local trusted stdio use: `python -m app.mcp_server`.
 
-## Limits and security
-- Defaults: 20 MB per upload, 20 PDF pages, 25 million image pixels, 100 queued OCR jobs, 10-minute worker timeout.
-- API binds to localhost. Put it behind a correctly configured HTTPS reverse proxy before remote access.
-- PostgreSQL and Redis are not published to the host.
-- Use a unique random bearer token and rotate it if exposed.
-- The worker is separate from the API, but this is not yet a hardened hostile-file sandbox. Do not process sensitive or untrusted production documents until isolation, rate limiting, audit logging, and resource controls are independently reviewed.
-- Source files are deleted when the worker finishes or fails. A worker crash can leave an orphaned file; add a scheduled cleanup policy before production.
-- OCR results expire from Redis after 24 hours. Redis persistence and backup policy must be reviewed before production.
+## Operations
+- `GET /health`: liveness.
+- `GET /ready`: PostgreSQL and Redis readiness.
+- `GET /v1/metrics`: authenticated JSON job counters.
+- `GET /metrics`: authenticated Prometheus metrics.
+- `docker compose logs -f api ocr-worker cleanup`: logs.
 
-## Project boundaries
-This public repository must not contain private business code, customer data, credentials, database dumps, or private keys. Private integrations must be separately allowlisted and explicitly approved by the hosting provider before any sponsored infrastructure is used for them.
+Files are deleted after processing or failure; cleanup deletes orphan files older than 24 hours. Completed/failed job records and OCR output are retained for 30 days. Configure and test database backups and restore.
 
-## Roadmap
-- [ ] Token scopes, per-client rate limits, and audit trail.
-- [ ] Orphan upload cleanup and stronger worker sandboxing.
-- [ ] Persistent job metadata and result-retention controls.
-- [ ] MCP protocol adapter with allowlisted tools.
-- [ ] Metrics, admin dashboard, backup/restore, and production hardening.
-- [ ] Automated integration tests and resource benchmarks.
+## Security boundaries
+The MVP uses one shared bearer token, not multi-user identity or scoped tokens. API port binds to localhost. Put it behind HTTPS before remote access; never publish Postgres/Redis. Worker container limits are not a hostile-file sandbox. Before production, add scoped identities, audit logs, host firewall/updates, OS-level sandboxing, malware scanning, backups, retention policy, and security/load testing. Do not process confidential documents until those controls are reviewed.
+
+This public project is separate from private business systems. No private project code, customer data, credentials, or keys belong here.
+
+## Development
+```bash
+pip install -r requirements.txt
+pytest -q
+```
+GitHub Actions builds the container and runs tests on pushes and pull requests.
 
 ## License
-Apache-2.0. See LICENSE.
+Apache-2.0. See [LICENSE](LICENSE).

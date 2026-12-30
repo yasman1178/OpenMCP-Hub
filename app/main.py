@@ -1,141 +1,94 @@
-import hmac
-import uuid
+import hmac,uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
-from redis import Redis
-from rq import Queue
-from rq.job import Job
-from rq.exceptions import NoSuchJobError
-
+from fastapi import FastAPI,File,Header,HTTPException,Query,Request,UploadFile
+from fastapi.responses import HTMLResponse,PlainTextResponse
 from app.config import settings
-from app.ocr import process_document
+from app.database import database_health,get_job,initialize_database,job_counts,list_jobs
+from app.jobs import enqueue_saved_file,redis_connection
+from app.mcp_server import mcp_http_app,mcp_lifespan
 
-app = FastAPI(
-    title="OpenMCP Hub",
-    description="Self-hosted open infrastructure for document processing and MCP tools.",
-    version="0.2.0",
-)
+def require_token(value):
+    if not value or not hmac.compare_digest(value,f"Bearer {settings.internal_api_token}"):
+        raise HTTPException(status_code=401,detail="Invalid or missing bearer token")
 
-ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
-MAX_QUEUE_LENGTH = 100
-CHUNK_SIZE = 1024 * 1024
+def rate_limit(request):
+    ip=request.client.host if request.client else "unknown"
+    redis=redis_connection(); key=f"openmcp:upload:{ip}"
+    count=redis.incr(key)
+    if count==1: redis.expire(key,60)
+    if count>20: raise HTTPException(status_code=429,detail="Upload rate limit exceeded")
 
+@asynccontextmanager
+async def lifespan(app):
+    async with mcp_lifespan(app): yield
 
-def _has_valid_image_signature(suffix: str, prefix: bytes) -> bool:
-    signatures = {
-        ".png": prefix.startswith(b"\x89PNG\r\n\x1a\n"),
-        ".jpg": prefix.startswith(b"\xff\xd8\xff"),
-        ".jpeg": prefix.startswith(b"\xff\xd8\xff"),
-        ".tif": prefix.startswith((b"II*\x00", b"MM\x00*")),
-        ".tiff": prefix.startswith((b"II*\x00", b"MM\x00*")),
-        ".webp": prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP",
-    }
-    return signatures.get(suffix, False)
+app=FastAPI(title="OpenMCP Hub",description="Self-hosted OCR, automation and MCP tools.",version="1.0.0",lifespan=lifespan)
+app.mount("/mcp",mcp_http_app)
 
-
-def redis_connection():
-    return Redis.from_url(settings.redis_url, socket_connect_timeout=3, socket_timeout=3)
-
-
-def require_token(authorization: str | None):
-    expected = f"Bearer {settings.internal_api_token}"
-    if not authorization or not hmac.compare_digest(authorization, expected):
-        raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
-
-
-@app.get("/", tags=["meta"])
+@app.get("/")
 def root():
-    return {
-        "name": "OpenMCP Hub",
-        "version": app.version,
-        "environment": settings.app_env,
-        "status": "development",
-    }
+    return {"name":"OpenMCP Hub","version":app.version,"status":"ready","dashboard":"/dashboard","mcp":"/mcp"}
 
+@app.get("/dashboard",response_class=HTMLResponse,include_in_schema=False)
+def dashboard():
+    return HTMLResponse((Path(__file__).parent/"dashboard.html").read_text(encoding="utf-8"))
 
-@app.get("/health", tags=["health"])
-def health():
-    return {"status": "ok"}
+@app.get("/health")
+def health(): return {"status":"ok"}
 
-
-@app.get("/ready", tags=["health"])
+@app.get("/ready")
 def readiness():
+    checks={}
+    try: database_health(); checks["database"]=True
+    except Exception: checks["database"]=False
+    try: redis_connection().ping(); checks["redis"]=True
+    except Exception: checks["redis"]=False
+    if not all(checks.values()): raise HTTPException(status_code=503,detail={"status":"not_ready","checks":checks})
+    return {"status":"ready","checks":checks}
+
+@app.get("/v1/metrics")
+def metrics(authorization:str|None=Header(default=None)):
+    require_token(authorization); return {"service":"openmcp-hub","jobs":job_counts()}
+
+@app.get("/metrics",response_class=PlainTextResponse)
+def prometheus_metrics(authorization:str|None=Header(default=None)):
+    require_token(authorization); counts=job_counts()
+    lines=["# HELP openmcp_ocr_jobs_total OCR jobs by status","# TYPE openmcp_ocr_jobs_total gauge"]
+    lines += [f'openmcp_ocr_jobs_total{{status="{s}"}} {counts[s]}' for s in ("queued","started","finished","failed")]
+    lines.append(f'openmcp_ocr_jobs_all {counts["total"]}')
+    return "\n".join(lines)+"\n"
+
+@app.post("/v1/ocr/jobs",status_code=202)
+async def create_ocr_job(request:Request,file:UploadFile=File(...),authorization:str|None=Header(default=None)):
+    require_token(authorization); rate_limit(request)
+    filename=Path(file.filename or "").name
+    suffix=Path(filename).suffix.lower()
+    path=Path(settings.upload_dir); path.mkdir(parents=True,exist_ok=True)
+    stored=path/f"{uuid.uuid4().hex}{suffix}"; total=0
     try:
-        redis_connection().ping()
+        with stored.open("xb") as output:
+            while chunk:=await file.read(1024*1024):
+                total+=len(chunk)
+                if total>settings.max_upload_mb*1024*1024: raise HTTPException(status_code=413,detail="File exceeds configured upload limit")
+                output.write(chunk)
+        try: job_id=enqueue_saved_file(stored,filename,total)
+        except ValueError as exc: raise HTTPException(status_code=415,detail=str(exc))
+        except RuntimeError as exc: raise HTTPException(status_code=429,detail=str(exc))
+        return {"job_id":job_id,"status":"queued"}
     except Exception:
-        raise HTTPException(status_code=503, detail="Redis is unavailable")
-    return {"status": "ready", "dependencies_checked": ["redis"]}
+        stored.unlink(missing_ok=True); raise
+    finally: await file.close()
 
+@app.get("/v1/ocr/jobs")
+def recent_jobs(limit:int=Query(default=20,ge=1,le=100),authorization:str|None=Header(default=None)):
+    require_token(authorization); items=list_jobs(limit); return {"items":items,"count":len(items)}
 
-@app.post("/v1/ocr/jobs", status_code=202, tags=["ocr"])
-async def create_ocr_job(
-    file: UploadFile = File(...),
-    authorization: str | None = Header(default=None),
-):
+@app.get("/v1/ocr/jobs/{job_id}")
+def read_job(job_id:str,authorization:str|None=Header(default=None)):
     require_token(authorization)
-    suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=415, detail="Unsupported file extension")
-
-    connection = redis_connection()
-    queue = Queue("ocr", connection=connection)
-    if len(queue) >= MAX_QUEUE_LENGTH:
-        raise HTTPException(status_code=429, detail="OCR queue is full; retry later")
-
-    upload_dir = Path(settings.upload_dir)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    stored_path = upload_dir / f"{uuid.uuid4().hex}{suffix}"
-    total = 0
-    prefix = b""
-    try:
-        with stored_path.open("xb") as destination:
-            while chunk := await file.read(CHUNK_SIZE):
-                total += len(chunk)
-                if total > settings.max_upload_mb * 1024 * 1024:
-                    raise HTTPException(status_code=413, detail="File exceeds configured upload limit")
-                if len(prefix) < 12:
-                    prefix += chunk[: 12 - len(prefix)]
-                destination.write(chunk)
-
-        if total == 0:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
-        if suffix == ".pdf":
-            if not prefix.startswith(b"%PDF-"):
-                raise HTTPException(status_code=415, detail="File content is not a valid PDF")
-        elif not _has_valid_image_signature(suffix, prefix):
-            raise HTTPException(status_code=415, detail="File content does not match its image extension")
-
-        job = queue.enqueue(
-            process_document,
-            str(stored_path),
-            suffix,
-            job_timeout=600,
-            result_ttl=86400,
-            failure_ttl=86400,
-        )
-        return {"job_id": job.id, "status": "queued"}
-    except Exception:
-        stored_path.unlink(missing_ok=True)
-        raise
-    finally:
-        await file.close()
-
-
-@app.get("/v1/ocr/jobs/{job_id}", tags=["ocr"])
-def get_ocr_job(job_id: str, authorization: str | None = Header(default=None)):
-    require_token(authorization)
-    if not job_id or len(job_id) > 100:
-        raise HTTPException(status_code=404, detail="Job not found")
-    try:
-        job = Job.fetch(job_id, connection=redis_connection())
-    except (NoSuchJobError, ValueError):
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    status = job.get_status(refresh=True)
-    payload = {"job_id": job.id, "status": status}
-    if status == "finished":
-        payload["result"] = job.return_value()
-    elif status == "failed":
-        payload["error"] = "OCR processing failed; check worker logs for the diagnostic."
-    return payload
+    if not job_id or len(job_id)>100: raise HTTPException(status_code=404,detail="Job not found")
+    job=get_job(job_id)
+    if not job: raise HTTPException(status_code=404,detail="Job not found")
+    if job["status"]=="failed": job["error"]="OCR processing failed; check worker logs for diagnostics."
+    return job
