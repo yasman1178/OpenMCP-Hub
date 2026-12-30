@@ -87,13 +87,15 @@ async def create_ocr_job(
                     prefix += chunk[: 8 - len(prefix)]
                 destination.write(chunk)
 
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
         if suffix == ".pdf" and not prefix.startswith(b"%PDF-"):
             raise HTTPException(status_code=415, detail="File content is not a valid PDF")
         if suffix != ".pdf" and not (
             prefix.startswith(b"\x89PNG\r\n\x1a\n")
             or prefix.startswith(b"\xff\xd8\xff")
             or prefix.startswith((b"II*\x00", b"MM\x00*"))
-            or (suffix == ".webp" and prefix.startswith(b"RIFF"))
+            or (suffix == ".webp" and prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP")
         ):
             raise HTTPException(status_code=415, detail="File content is not a supported image")
 
