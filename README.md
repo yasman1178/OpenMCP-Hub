@@ -1,62 +1,74 @@
 # OpenMCP Hub
 
-Open-source, self-hosted infrastructure for exposing document-processing and automation tools through a small API and an MCP-compatible service layer.
+Open-source, self-hosted infrastructure for document processing and automation tools, with a small API and a queued OCR worker.
 
-**Status:** early development scaffold; not production-ready.
-
-## Goals
-- Docker Compose deployment on a self-managed Linux host.
-- Health and readiness endpoints.
-- PostgreSQL metadata storage and Redis queue foundation.
-- A future isolated OCR pipeline for images and multi-page PDFs.
-- A future MCP adapter with explicit tool allowlists.
-- Per-integration credentials, scopes, quotas, and audit logs.
+**Status:** early development; not production-ready.
 
 ## Current implementation
-This initial repository contains a minimal FastAPI service, health endpoints, Docker Compose services for PostgreSQL and Redis, configuration templates, and security documentation. OCR workers, MCP protocol tools, authentication middleware, and production hardening are not yet implemented.
+- FastAPI service with health and Redis readiness checks.
+- Authenticated OCR upload and job-status endpoints.
+- Redis-backed RQ queue and a separate worker container.
+- Tesseract OCR for Arabic and English images and PDFs.
+- PDF page, upload size, image pixel, queue length, and job-time limits.
+- PostgreSQL and Redis services in Docker Compose.
+
+OCR is performed locally by Tesseract; no paid OCR API is called. PDF pages are rendered with PyMuPDF. OCR output is kept in Redis job results for 24 hours; source files are deleted by the worker after processing. Failed jobs retain diagnostic details only in worker logs.
 
 ## Quick start
+Copy the template and set unique secrets:
 ```bash
 cp .env.example .env
-```
-
-Generate independent secrets (run twice, using a different value each time):
-```bash
 openssl rand -hex 32
 ```
+Generate a second independent value for INTERNAL_API_TOKEN. Set a strong POSTGRES_PASSWORD and keep .env private.
 
-Put the generated values in `.env` as `APP_SECRET_KEY` and `INTERNAL_API_TOKEN`. Set a strong `POSTGRES_PASSWORD` too.
-
-Start:
+Start the stack:
 ```bash
 docker compose up -d --build
 ```
 
-Check:
+Check API health:
 ```bash
 curl http://localhost:8080/health
 ```
 
-Logs:
+Submit an OCR document (replace the token and file path):
 ```bash
-docker compose logs -f api
+curl -X POST http://localhost:8080/v1/ocr/jobs \
+  -H "Authorization: Bearer YOUR_INTERNAL_API_TOKEN" \
+  -F "file=@./document.pdf"
 ```
 
-## Security boundaries
-- This public repository must never contain customer data, private application code, credentials, database dumps, or private keys.
-- Do not expose PostgreSQL or Redis ports publicly.
-- Bind the API to localhost and put it behind a properly configured HTTPS reverse proxy before internet access.
-- Give every integration a separate, revocable, least-privilege token.
-- Do not connect private business systems until the connector is explicitly allowlisted and the host provider's terms permit that workload.
-- Uploaded documents are untrusted input. OCR must run with resource limits and isolated temporary storage before production use.
+Check a job:
+```bash
+curl http://localhost:8080/v1/ocr/jobs/JOB_ID \
+  -H "Authorization: Bearer YOUR_INTERNAL_API_TOKEN"
+```
+
+Logs:
+```bash
+docker compose logs -f api ocr-worker
+```
+
+## Limits and security
+- Defaults: 20 MB per upload, 20 PDF pages, 25 million image pixels, 100 queued OCR jobs, 10-minute worker timeout.
+- API binds to localhost. Put it behind a correctly configured HTTPS reverse proxy before remote access.
+- PostgreSQL and Redis are not published to the host.
+- Use a unique random bearer token and rotate it if exposed.
+- The worker is separate from the API, but this is not yet a hardened hostile-file sandbox. Do not process sensitive or untrusted production documents until isolation, rate limiting, audit logging, and resource controls are independently reviewed.
+- Source files are deleted when the worker finishes or fails. A worker crash can leave an orphaned file; add a scheduled cleanup policy before production.
+- OCR results expire from Redis after 24 hours. Redis persistence and backup policy must be reviewed before production.
+
+## Project boundaries
+This public repository must not contain private business code, customer data, credentials, database dumps, or private keys. Private integrations must be separately allowlisted and explicitly approved by the hosting provider before any sponsored infrastructure is used for them.
 
 ## Roadmap
-- [ ] Authentication middleware, token scopes, rate limiting, and audit trail.
-- [ ] OCR worker for images and multi-page PDFs.
-- [ ] Bounded queue, retries, job status, and retention policy.
-- [ ] MCP adapter with allowlisted tools.
-- [ ] Metrics and admin dashboard.
-- [ ] Automated integration tests, backups, and deployment hardening.
+- [ ] Token scopes, per-client rate limits, and audit trail.
+- [ ] Orphan upload cleanup and stronger worker sandboxing.
+- [ ] Persistent job metadata and result-retention controls.
+- [ ] MCP protocol adapter with allowlisted tools.
+- [ ] Metrics, admin dashboard, backup/restore, and production hardening.
+- [ ] Automated integration tests and resource benchmarks.
 
 ## License
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See LICENSE.
