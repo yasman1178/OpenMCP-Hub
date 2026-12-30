@@ -5,8 +5,15 @@ from fastapi import FastAPI,File,Header,HTTPException,Query,Request,UploadFile
 from fastapi.responses import HTMLResponse,PlainTextResponse
 from app.config import settings
 from app.database import database_health,get_job,initialize_database,job_counts,list_jobs
-from app.jobs import enqueue_saved_file,redis_connection
+from app.jobs import enqueue_saved_file,redis_connection,validate_header
 from app.mcp_server import mcp_http_app,mcp_lifespan
+
+def _has_valid_image_signature(suffix,prefix):
+    try:
+        validate_header(suffix,prefix)
+        return True
+    except ValueError:
+        return False
 
 def require_token(value):
     if not value or not hmac.compare_digest(value,f"Bearer {settings.internal_api_token}"):
