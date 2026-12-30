@@ -1,5 +1,4 @@
 import hmac
-import os
 import uuid
 from pathlib import Path
 
@@ -21,6 +20,18 @@ app = FastAPI(
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
 MAX_QUEUE_LENGTH = 100
 CHUNK_SIZE = 1024 * 1024
+
+
+def _has_valid_image_signature(suffix: str, prefix: bytes) -> bool:
+    signatures = {
+        ".png": prefix.startswith(b"\x89PNG\r\n\x1a\n"),
+        ".jpg": prefix.startswith(b"\xff\xd8\xff"),
+        ".jpeg": prefix.startswith(b"\xff\xd8\xff"),
+        ".tif": prefix.startswith((b"II*\x00", b"MM\x00*")),
+        ".tiff": prefix.startswith((b"II*\x00", b"MM\x00*")),
+        ".webp": prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP",
+    }
+    return signatures.get(suffix, False)
 
 
 def redis_connection():
@@ -83,21 +94,17 @@ async def create_ocr_job(
                 total += len(chunk)
                 if total > settings.max_upload_mb * 1024 * 1024:
                     raise HTTPException(status_code=413, detail="File exceeds configured upload limit")
-                if len(prefix) < 8:
-                    prefix += chunk[: 8 - len(prefix)]
+                if len(prefix) < 12:
+                    prefix += chunk[: 12 - len(prefix)]
                 destination.write(chunk)
 
         if total == 0:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
-        if suffix == ".pdf" and not prefix.startswith(b"%PDF-"):
-            raise HTTPException(status_code=415, detail="File content is not a valid PDF")
-        if suffix != ".pdf" and not (
-            prefix.startswith(b"\x89PNG\r\n\x1a\n")
-            or prefix.startswith(b"\xff\xd8\xff")
-            or prefix.startswith((b"II*\x00", b"MM\x00*"))
-            or (suffix == ".webp" and prefix.startswith(b"RIFF") and prefix[8:12] == b"WEBP")
-        ):
-            raise HTTPException(status_code=415, detail="File content is not a supported image")
+        if suffix == ".pdf":
+            if not prefix.startswith(b"%PDF-"):
+                raise HTTPException(status_code=415, detail="File content is not a valid PDF")
+        elif not _has_valid_image_signature(suffix, prefix):
+            raise HTTPException(status_code=415, detail="File content does not match its image extension")
 
         job = queue.enqueue(
             process_document,

@@ -12,9 +12,13 @@ warnings.simplefilter("error", Image.DecompressionBombWarning)
 
 
 def _recognize(image: Image.Image) -> str:
-    image = ImageOps.exif_transpose(image).convert("RGB")
+    # Check dimensions before conversion: RGB conversion can allocate a large buffer.
     if image.width * image.height > settings.max_image_pixels:
         raise ValueError("Image exceeds configured pixel limit")
+    image = ImageOps.exif_transpose(image)
+    if image.width * image.height > settings.max_image_pixels:
+        raise ValueError("Image exceeds configured pixel limit")
+    image = image.convert("RGB")
     text = pytesseract.image_to_string(image, lang=settings.ocr_language, config="--psm 6")
     return text[:1_000_000]
 
@@ -34,6 +38,8 @@ def process_document(file_path: str, suffix: str) -> dict:
                     if estimated_pixels > settings.max_image_pixels:
                         raise ValueError("PDF page dimensions exceed configured pixel limit")
                     pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                    if pixmap.width * pixmap.height > settings.max_image_pixels:
+                        raise ValueError("Rendered PDF page exceeds configured pixel limit")
                     image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
                     pages.append({"page": index + 1, "text": _recognize(image)})
         else:
